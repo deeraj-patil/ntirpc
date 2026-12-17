@@ -1627,48 +1627,44 @@ tls_dpr:
 		ioq = rec->ev_u.epoll.xioq_send;
 		fun = svc_rqst_xprt_task_send;
 	} else if (ev->events & EPOLLERR) {
-		/*
-		 * ERR alone (typical MSG_ZEROCOPY completion). ONESHOT
-		 * already disarmed this registration — rearm the same side
-		 * or recv/send stays hung forever. Lone EPOLLHUP is left to
-		 * the unhandled path (connection is going away).
-		 */
-		const bool is_send =
-			(ev_data.data.unique_id & SVC_EPOLL_SEND_FLAG) != 0;
-		uint16_t rearm_flag = is_send ? SVC_XPRT_FLAG_ADDED_SEND
-					      : SVC_XPRT_FLAG_ADDED_RECV;
-		uint16_t xp_flags;
+		/* For EPOLLHUP let it take default path (connect going away).*/
+		if (!(ev->events & EPOLLHUP) &&
+		     (rec->zc_sock_ok ||
+		      atomic_fetch_uint32_t(&rec->zc_inflight) > 0)) {
+			/*
+			 * ERR alone (typical MSG_ZEROCOPY completion). ONESHOT
+			 * already disarmed this registration — rearm the same side
+			 * or recv/send stays hung forever.
+			 */
+			const bool is_send =
+				(ev_data.data.unique_id & SVC_EPOLL_SEND_FLAG) != 0;
+			uint16_t rearm_flag = is_send ? SVC_XPRT_FLAG_ADDED_SEND
+				: SVC_XPRT_FLAG_ADDED_RECV;
+			uint16_t xp_flags;
 
-		if (ev->events & EPOLLHUP) {
-			SVC_RELEASE(&rec->xprt, SVC_RELEASE_FLAG_NONE);
-			return NULL;
-		}
+			/*
+			 * MSG_ZEROCOPY completion: calling svc_ioq_zc_drain() in epoll thread
+			 * will cause socket lock conetention
+			 * So drain is deferred to svc_ioq_write() on the worker
+			 * thread, which already serialises all sends for this xprt
+			 * under IOQ_WRITING. The TAILQ_EMPTY(&rec->zcq) guard there
+			 * is the trigger. No extra flag needed.
+			 */
 
-		/*
-		 * MSG_ZEROCOPY completion: DO NOT call svc_ioq_zc_drain() here
-		 * on the epoll thread. drain calls recvmsg(MSG_ERRQUEUE) which
-		 * acquires lock_sock_nested() on the TCP socket — the same
-		 * lock tcp_sendmsg holds on the worker thread. That cross-
-		 * thread contention measured +1.25% CPU in flamegraph L3
-		 * (lock_sock_nested 1.96%→3.21%, __lock_sock spin +1.51%).
-		 *
-		 * The drain is deferred to svc_ioq_write() on the worker
-		 * thread, which already serialises all sends for this xprt
-		 * under IOQ_WRITING. The TAILQ_EMPTY(&rec->zcq) guard there
-		 * is the trigger. No extra flag needed.
-		 */
-
-		xp_flags = atomic_postclear_uint16_t_bits(&rec->xprt.xp_flags,
-							  rearm_flag);
-		if ((xp_flags & rearm_flag)
-		    && !(xp_flags & SVC_XPRT_FLAG_DESTROYED)) {
-			if (unlikely(svc_rqst_rearm_events(&rec->xprt,
-							   rearm_flag))) {
-				__warnx(TIRPC_DEBUG_FLAG_ERROR,
-					"%s: %p fd %d failed rearm after EPOLLERR",
-					__func__, &rec->xprt, rec->xprt.xp_fd);
+			xp_flags = atomic_postclear_uint16_t_bits(&rec->xprt.xp_flags,
+					rearm_flag);
+			if ((xp_flags & rearm_flag)
+					&& !(xp_flags & SVC_XPRT_FLAG_DESTROYED)) {
+				if (unlikely(svc_rqst_rearm_events(&rec->xprt,
+								rearm_flag))) {
+					__warnx(TIRPC_DEBUG_FLAG_WARN,
+							"%s: %p fd %d failed rearm after EPOLLERR",
+							__func__, &rec->xprt, rec->xprt.xp_fd);
+				}
 			}
 		}
+		XPRT_UNIQUE_AUTO_TRACEPOINT(&rec->xprt, epoll_event, TRACE_INFO,
+			"EPOLLERR epoll event. ev_flag: {}", ev->events);
 		SVC_RELEASE(&rec->xprt, SVC_RELEASE_FLAG_NONE);
 		return NULL;
 	} else {
