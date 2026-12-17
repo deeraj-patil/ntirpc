@@ -787,6 +787,9 @@ svc_ioq_flushv(SVCXPRT *xprt, struct xdr_ioq *xioq)
 #if HAVE_TCP_ZEROCOPY
 		use_zc = false;
 		if (__svc_params->tcp_zerocopy_enabled &&
+#ifdef USE_TLS
+		   !xprt->xp_tls.tls_established &&
+#endif
 		    REC_XPRT(xprt)->zc_sock_ok &&
 		    remaining >= __svc_params->tcp_zerocopy_min_bytes) {
 			send_flags |= MSG_ZEROCOPY;
@@ -804,17 +807,11 @@ again:
 		errno = 0;
 
 #ifdef USE_TLS
-		/* TLS encrypts into its own buffers; MSG_ZEROCOPY on the
-		 * cleartext iov is not applicable.
-		 */
-#if HAVE_TCP_ZEROCOPY
-		use_zc = false;
-		result = svc_tls_send(xprt, &msg, send_flags & ~MSG_ZEROCOPY);
-#else
 		result = svc_tls_send(xprt, &msg, send_flags);
-#endif
 #else
 		result = sendmsg(xprt->xp_fd, &msg, send_flags);
+#endif
+
 #if HAVE_TCP_ZEROCOPY
 		/* ENOBUFS: ZC path unavailable; retry once without it. */
 		if (unlikely(result < 0 && use_zc && errno == ENOBUFS)) {
@@ -823,7 +820,6 @@ again:
 			errno = 0;
 			result = sendmsg(xprt->xp_fd, &msg, send_flags);
 		}
-#endif
 #endif
 
 		error = errno;
